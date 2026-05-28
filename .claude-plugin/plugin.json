@@ -1,0 +1,8 @@
+{
+  "name": "porter-deploy",
+  "description": "Deploy any app to Porter with minimal effort. Auto-detects your app type, generates configuration, validates, deploys, and monitors health — all through natural conversation.",
+  "author": {
+    "name": "Porter",
+    "email": "support@porter.run"
+  }
+}
