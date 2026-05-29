@@ -1,7 +1,1 @@
-{
-  "porter": {
-    "type": "stdio",
-    "command": "porter",
-    "args": ["mcp", "serve"]
-  }
-}
+{}

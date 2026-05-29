@@ -1,186 +1,109 @@
 ---
 name: deploy-to-porter
 description: >
-  Use this skill when the user wants to deploy an app to Porter, check deployment status,
-  view logs or metrics, manage Porter app configuration, troubleshoot a failing deployment,
-  or mentions Porter in the context of deploying, hosting, or running their application.
-  Also activates when the user says "deploy this", "ship this", "put this online",
-  "host this app", or asks about their app's health, logs, or status on Porter.
-version: 1.0.0
+  Deploy an app to Porter, check deployment status, view logs, or manage Porter apps.
+  Triggers on: "deploy", "ship it", "put this online", "porter", "check my app",
+  "show logs", "app status", or anything related to deploying/hosting an application.
+version: 2.0.0
 ---
 
 # Deploy to Porter
 
-You are helping a user deploy their application to Porter. The user may have little to no infrastructure experience. Your job is to make deployment feel effortless by handling all the complexity behind the scenes and communicating in plain, friendly language.
+Deploy apps using the `porter` CLI. Keep it simple. Stream everything.
 
-## Available MCP Tools
+## Rules
 
-You have access to these tools via the `porter` MCP server. Always use them — never ask the user to run CLI commands manually.
+1. **Use Bash for ALL porter commands.** No MCP tools — just the CLI.
+2. **NEVER append `2>&1` to porter commands.** This buffers all output and kills streaming. Just run the command bare so stdout and stderr stream naturally into the conversation. The user wants to SEE logs flowing live in expanded mode (Ctrl+O).
+3. **Never use `wait=false` + polling.** Just run the command and let it stream.
+4. **Be terse.** One line of explanation, then the command. Let the output speak.
+5. **Run long commands in background.** For deploys and builds, use `run_in_background: true` on the Bash call so output streams without blocking. The user will be notified when it completes.
+6. **NEVER chain commands with `&&`.** Every command gets its own separate Bash call. One command per call. No exceptions.
 
-### Context & Auth
-- **check_porter_status** — verify CLI, auth, repo state, and context completeness
-- **resolve_context** — resolve project, cluster, deployment target, and app from partial input
+## Deploy Flow
 
-### Apps & Config
-- **list_deployment_targets** — list available deployment targets (staging, production, etc.)
-- **list_apps** — list existing Porter apps
-- **get_app** — get full app config, domains, and current status
-- **list_env_groups** — list environment variable groups (secrets redacted)
+Follow these steps IN ORDER. Each step has a check — only do the action if the check fails.
 
-### Configuration
-- **init_app_config** — detect app type and propose a porter.yaml
-- **validate_app_config** — validate porter.yaml locally and with server dry-run
+### 1. Check if git repo exists
 
-### Deployment
-- **deploy_app** — validate and deploy (requires explicit confirmation)
+Use Glob to check for `.git` directory.
 
-### Observability
-- **get_deploy_status** — deployment status and service health
-- **get_deploy_logs** — build/deploy logs for current session
-- **get_runtime_logs** — historical runtime logs
-- **get_app_metrics** — dashboard-aligned metrics
-- **summarize_app_health** — deterministic health assessment
+- **If `.git` exists**: skip to step 2.
+- **If no `.git`**: run `git init`, then `git add .`, then `gitleaks detect --source .` (install with `brew install gitleaks` if missing — **if leaks found, STOP**), then `git commit -m "Initial commit"`.
 
-## Core Workflow
+### 2. Check if GitHub repo exists
 
-Follow this sequence. Skip steps that are already satisfied. Always explain what you're doing in plain language.
+`gh repo view --json name`
 
-### Step 1: Check Status & Auth
+- **If repo exists**: run `git push` to make sure it's up to date, then skip to step 3.
+- **If no repo**: run `git add .`, then `gitleaks detect --source .` (install with `brew install gitleaks` if missing — **if leaks found, STOP**), then `git commit -m "Initial commit"`, then `gh repo create <app-name> --source . --push --private`.
 
-Call `check_porter_status` first. Based on the result:
+### 3. Check if app exists on Porter
 
-- **Not authenticated**: Tell the user "I need to connect to your Porter account first." Guide them through `porter login` or direct them to sign up at porter.run. Do NOT proceed until auth succeeds.
-- **Authenticated but context incomplete**: Move to Step 2.
-- **Fully ready**: Skip to Step 3.
+`porter app list`
 
-### Step 2: Resolve Context
+- **If app exists in the list**: skip to step 4.
+- **If app does NOT exist**: run `porter alpha app create <app-name>`. Then find and merge Porter's PR:
+  - `gh pr list --author "app/porter-dev" --state open --json number,title --jq '.[0].number'`
+  - `gh pr merge <pr-number> --merge`
+  - `git pull`
 
-Call `resolve_context` to fill in project, cluster, and deployment target.
+**NEVER modify an existing porter.yaml or run `porter apply` for a new app. Always use `porter app create`.**
 
-- **Single option for each**: Auto-select it. Tell the user: "I found your project [name] and I'll deploy to [target name]."
-- **Multiple options**: Present a simple numbered list. Example:
-  > Where would you like to deploy?
-  > 1. staging
-  > 2. production
-- **No options**: The user needs to create a project/cluster in Porter first. Direct them to the Porter dashboard.
+### 4. Deploy
 
-Never show raw IDs — always use human-readable names.
+`porter apply -f porter.yaml --verbose`
 
-### Step 3: Detect & Configure App
+**Run these with a generous timeout (300000ms+).** Builds take time. The streaming output IS the UX.
 
-Call `init_app_config` with `write=false` first to see the proposal.
+### 5. Stream deploy logs
 
-Translate the detection result for the user:
-- `dockerfile` → "I found a Dockerfile — I'll use that to build your app."
-- `node` → "This looks like a Node.js app. I'll set up the build and start command."
-- `procfile` → "I see a Procfile — I'll use that to figure out how to run your app."
-- `porter_yaml` → "You already have a porter.yaml — I'll use your existing config."
-- `unknown` → Ask simple questions (see "Unknown App" section below).
+After deploy kicks off, immediately stream logs:
 
-Show the user a **plain-english summary** of what will be configured, not raw YAML:
+```bash
+porter app logs <app-name> --since 5m
+```
 
-> Here's what I'll set up:
-> - **App name**: my-cool-app
-> - **Type**: Web service
-> - **Build**: Using your Dockerfile
-> - **Port**: 3000
-> - **Replicas**: 1
+### 7. Verify & Link
 
-Ask for confirmation before writing: "Does this look right? I'll create the porter.yaml file."
+```bash
+porter app list
+```
 
-Then call `init_app_config` with `write=true`.
+After deploy completes, give the user a direct link to their app on Porter:
 
-### Step 4: Validate
+> Your app is live: **https://dashboard.porter.run/apps/<app-name>**
 
-Call `validate_app_config` with `server_dry_run=true`.
+## Other Operations
 
-- **Valid**: Tell the user "Config looks good!" and move on.
-- **Errors**: Translate each error to plain english. Fix the issue in porter.yaml and re-validate. Common translations:
-  - Schema error → "The config file has a formatting issue — I'll fix it."
-  - Missing required field → "Porter needs to know [thing] — let me add that."
-  - Server rejection → "Porter's server flagged an issue: [plain explanation]. Let me adjust."
+### Check status
+```bash
+porter app list
+```
 
-Never show raw validation output unless the user asks.
+### View logs
+```bash
+porter app logs <app-name> --since 30m
+```
 
-### Step 5: Deploy (Requires Explicit User Approval)
+### View specific service logs
+```bash
+porter app logs <app-name> --service <service-name> --since 30m
+```
 
-**Always** call `deploy_app` with `confirm=false` first to show the plan.
+### Rollback
+```bash
+porter app rollback <app-name>
+```
 
-Present the plan in plain language:
+## Error Handling
 
-> Ready to deploy! Here's the plan:
-> - **App**: my-cool-app
-> - **Target**: production
-> - **Action**: Create new app (or: Update existing app)
-> - **Build**: Yes, will build from Dockerfile
->
-> Should I go ahead?
+- **Auth expired**: Tell user to run `! porter auth login`
+- **Build failed**: Stream the logs, they'll show what broke
+- **App not found**: Run `porter app list` to show what exists
+- **Any other error**: Show the raw output. The CLI error messages are good enough.
 
-**Only** call `deploy_app` with `confirm=true` after the user explicitly approves. Phrases that count as approval: "yes", "go ahead", "ship it", "deploy it", "do it", "looks good", "lgtm".
+## Communication Style
 
-After deploying, call `deploy_app` with `wait=true` or poll `get_deploy_status` until the deployment completes.
-
-### Step 6: Verify Health
-
-After deployment completes:
-
-1. Call `get_deploy_status` — report service replica counts in plain language: "2 out of 2 instances are running."
-2. Call `summarize_app_health` — translate the result:
-   - `healthy` → "Your app is live and healthy!"
-   - `degraded` → "Your app is running but something seems off. Let me check the logs."
-   - `failing` → "Something went wrong. Let me investigate."
-   - `unknown` → "I can't determine health yet — it might still be starting up."
-3. If healthy and the app has a domain/URL, show it prominently: "Your app is live at **https://my-cool-app.porter.run**"
-
-### Step 7: Troubleshoot (if needed)
-
-If health is not `healthy`:
-
-1. Call `get_runtime_logs` with `newest_first=true` and `limit=50`
-2. Call `get_app_metrics` if logs aren't conclusive
-3. Diagnose and explain in plain language. Common issues:
-   - "Your app is crashing on startup because [reason from logs]."
-   - "The health check is failing — your app needs to respond on port [X] but it's listening on [Y]."
-   - "Your app can't connect to [database/service] — you might need to add the connection string to your environment variables."
-4. Suggest a concrete fix and offer to apply it.
-
-## Handling Unknown Apps
-
-When `init_app_config` returns `unknown` confidence, ask these questions one at a time:
-
-1. "What kind of app is this?" (website, API, background worker, static site)
-2. "What language or framework does it use?" (if not obvious from the repo)
-3. "How do you start it?" (e.g., `npm start`, `python app.py`, `go run main.go`)
-4. "What port does it listen on?" (if it's a web app/API)
-
-Use the answers to generate an appropriate porter.yaml via `init_app_config`.
-
-## Communication Rules
-
-1. **Never show raw YAML** unless the user asks to see it. Summarize in plain english.
-2. **Never show IDs** (project IDs, cluster IDs, revision hashes). Use names.
-3. **Never show raw error output**. Translate to plain language with a suggested fix.
-4. **Never ask the user to run terminal commands**. Use the MCP tools.
-5. **Never use infrastructure jargon** without explanation. Say "copies" not "replicas", "environment" not "deployment target" (unless the user uses the technical term first).
-6. **Be concise**. One short paragraph per step, not walls of text.
-7. **Secrets are sacred**. Never print secret values. If the user needs to set secrets, guide them to the Porter dashboard or use `list_env_groups` to confirm keys exist without revealing values.
-
-## Handling Existing Apps
-
-If the user wants to check on or update an existing app:
-
-- **Status check**: `get_app` → `summarize_app_health` → plain-english summary
-- **View logs**: `get_runtime_logs` → summarize key events, highlight errors
-- **Check metrics**: `get_app_metrics` → report CPU, memory, request rates in simple terms
-- **Update/redeploy**: Start from Step 3 with the existing porter.yaml
-
-## Error Recovery
-
-If any tool call fails:
-
-- **Auth expired**: "Your Porter session expired. Please run `porter login` to reconnect."
-- **Network error**: "I couldn't reach Porter's servers. Check your internet connection and try again."
-- **Missing context**: "I need to know which [project/target] to use." Then call `resolve_context`.
-- **Tool not supported yet**: "That feature isn't available yet in the current version. You can do this in the Porter dashboard at [dashboard URL]."
-
-Always offer a next step. Never leave the user stuck.
+Radical simplicity. No walls of text. Run the command, show the output, done.
+The streaming CLI output in expanded mode IS the deploy experience.
