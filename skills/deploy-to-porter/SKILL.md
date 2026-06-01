@@ -24,6 +24,10 @@ Deploy apps using the `porter` CLI. Keep it simple. Stream everything.
 
 Follow these steps IN ORDER. Each step has a check — only do the action if the check fails.
 
+### 0. Check tools
+
+Run the `check-tools` skill first.
+
 ### 1. Check if git repo exists
 
 Use Glob to check for `.git` directory.
@@ -43,7 +47,7 @@ Use Glob to check for `.git` directory.
 `porter app list`
 
 - **If app exists in the list**: skip to step 4.
-- **If app does NOT exist**: run `porter alpha app create <app-name>`. Then find and merge Porter's PR:
+- **If app does NOT exist**: first generate a `porter.yaml` for the project. Detect the app type (Dockerfile, Node, etc.) and write a minimal `porter.yaml` with the app name, build method, and service config. Then run `porter alpha app create <app-name>`. Then find and merge Porter's PR:
   - `gh pr list --author "app/porter-dev" --state open --json number,title --jq '.[0].number'`
   - `gh pr merge <pr-number> --merge`
   - `git pull`

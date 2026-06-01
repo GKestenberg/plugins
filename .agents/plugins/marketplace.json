@@ -1,0 +1,20 @@
+{
+  "name": "workstation",
+  "interface": {
+    "displayName": "Workstation"
+  },
+  "plugins": [
+    {
+      "name": "workstation",
+      "source": {
+        "source": "local",
+        "path": "./plugins/workstation"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

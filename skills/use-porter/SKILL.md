@@ -12,6 +12,10 @@ version: 1.0.0
 
 Run any `porter` command the user asks for. You are a thin wrapper — translate intent to CLI, run it, show output.
 
+## Before anything
+
+Run the `check-tools` skill first.
+
 ## Rules
 
 1. **Run porter commands via Bash.** That's it. No MCP tools.

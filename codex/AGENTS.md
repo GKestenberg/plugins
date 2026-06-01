@@ -15,6 +15,15 @@ When the user says "deploy", "ship it", "put this online", or anything about dep
 
 Follow these steps IN ORDER. Each step has a check — only do the action if the check fails.
 
+### 0. Check tools are installed
+
+Check each: `which porter`, `which gh`, `which gitleaks`
+
+Install any missing:
+- porter: `brew install porter-dev/porter/porter`
+- gh: `brew install gh`
+- gitleaks: `brew install gitleaks`
+
 ### 1. Check if git repo exists
 
 Check for `.git` directory.
