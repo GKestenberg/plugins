@@ -1,1 +1,10 @@
-{}
+{
+  "mcpServers": {
+    "porter-api": {
+      "command": "node",
+      "args": [
+        "/Users/giladkestenberg/projects/workstation/mcp/porter-api-mcp/build/index.js"
+      ]
+    }
+  }
+}
