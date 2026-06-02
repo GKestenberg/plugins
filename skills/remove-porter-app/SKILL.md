@@ -1,6 +1,6 @@
 ---
 name: remove-porter-app
-description: Tear down Porter apps for this repo (and optionally the datastores) using only the Porter MCP. Discovers apps from local porter.yaml files, confirms with the user, deletes apps, then asks separately whether to delete the project datastores. Use when the user says "remove from porter", "delete the apps", "tear it down", or "uninstall the porter stuff".
+description: Tear down Porter apps for this repo (and optionally the datastores) using only the Porter MCP. Discovers apps from local porter.yaml files, agrees teardown scope up front, deletes apps, then walks the user through datastores and env groups with named confirmations. Use when the user says "remove from porter", "delete the apps", "tear it down", or "uninstall the porter stuff".
 ---
 
 # Remove Porter Apps (MCP-only)
@@ -12,7 +12,7 @@ Tear down everything this repo deploys to Porter. Discovers what to delete from 
 - Porter control plane: MCP only (`mcp__plugin_porter-deploy_porter-api__*`). No `porter` CLI.
 - File ops: native Read / Write / Edit.
 - Bash: only `find`, `git`, navigation.
-- Destructive actions (`delete_application`, `delete_datastore`, `delete_environment_group`) always confirm with the user first. Auto-mode blocks them regardless.
+- Destructive actions (`delete_application`, `delete_datastore`, `delete_environment_group`) require a confirmation message that **names the specific resource** being deleted. A bare "yes" after a generic prompt is not sufficient authorization — the user must be able to see, by name, what they're agreeing to remove.
 - One MCP call per logical step.
 
 ---
@@ -26,13 +26,30 @@ If `user does not have a role`, call `porter_authenticate` and retry.
 
 ---
 
+## Step 0.5. Agree teardown scope up front
+
+Before any listing or deletion, ask the user what to remove:
+
+```
+Scope of teardown:
+  a) Apps only
+  b) Apps + orphaned env groups
+  c) Apps + datastores + orphaned env groups  (full teardown)
+```
+
+Record the answer. The reason to ask up front: a vague request like "remove this app" is ambiguous about datastores and env groups, and those are independently expensive (storage, snapshots, shared config). Settling scope at the top means each later confirmation is about *which* resources, not *whether* this class is in play.
+
+If the user re-scopes mid-flow ("also delete the db"), treat that as a new authorization for the named resource class and re-confirm by name before deleting.
+
+---
+
 ## Step 1. Discover apps from local `porter.yaml` files
 
 ```bash
 find . -maxdepth 4 -name "porter.yaml" -not -path "*/node_modules/*"
 ```
 
-For each file, native Read it and extract `name:` -> build a list of `app_names`. If no `porter.yaml` files exist, ask the user which apps to remove (no implicit discovery from Porter — that risks deleting unrelated apps in the same project).
+For each file, native Read it and extract `name:` -> build a list of `app_names`. Also infer `project_slug` from the common prefix (e.g. `stocks-fe`, `stocks-be` -> `stocks`). If no `porter.yaml` files exist, ask the user which apps to remove (no implicit discovery from Porter — that risks deleting unrelated apps in the same project).
 
 ---
 
@@ -40,7 +57,7 @@ For each file, native Read it and extract `name:` -> build a list of `app_names`
 
 Call `list_apps` (with `project_id`, `cluster_id`). Intersect with `app_names` from Step 1.
 
-Present to the user:
+Present to the user, naming each app explicitly:
 
 ```
 Apps to remove from project <project_id> / cluster <cluster_id>:
@@ -49,67 +66,70 @@ Apps to remove from project <project_id> / cluster <cluster_id>:
 
 Apps in local porter.yaml not found on Porter (already gone):
   - <app_name_3>
+
+Confirm deletion of the named apps above?
 ```
 
-Wait for explicit confirmation before any deletion.
+Wait for explicit confirmation. The list of names in the prompt is what scopes the subsequent `delete_application` calls — do not delete anything you did not name here.
 
 ---
 
 ## Step 3. Delete apps
 
-For each confirmed app, call `delete_application` with `project_id`, `application_id`, `deployment_target_id`.
+For each confirmed app, call `delete_application` with `project_id`, `application_id`.
 
-Run sequentially (one MCP call per app). If any returns an error other than "not found", surface it and stop — do not continue blindly.
+Run in parallel where possible (apps are independent). If any returns an error other than 404, surface it and stop — do not continue blindly.
 
 ---
 
-## Step 4. Inspect datastores
+## Step 4. Datastores (only if scope from Step 0.5 includes them)
+
+If scope is `a` (apps only), skip to Step 6.
 
 Call `list_datastores` (with `project_id`).
 
-Filter to datastores that look related to this project. Heuristic: name starts with `<project>-` (where `<project>` is inferred from the first `porter.yaml` `name` field, e.g. `stocks-fe` -> project `stocks`). If the heuristic is ambiguous, show the full list and ask.
+Filter to datastores whose name starts with `<project_slug>-` or equals `<project_slug>`. If the heuristic returns nothing or is ambiguous, show the full list and ask which to remove.
 
-Present:
+Present, naming each datastore explicitly:
 
 ```
-Datastores in project <project_id>:
+Datastores matching project "<project_slug>":
   - <name> (type: <type>, status: <status>, id: <uuid>)
   - ...
 
-Delete these datastores too? [yes / no / pick]
+Confirm deletion of the named datastores above?
 ```
 
-- `yes`: delete every listed datastore in Step 5.
-- `no`: skip Step 5.
-- `pick`: ask which ones, delete only those.
-
-Datastores are independently expensive (storage, snapshots) — never auto-delete without an explicit yes.
+A "yes" only authorizes the resources named in this message. If the user says "pick", ask which by name and re-confirm.
 
 ---
 
-## Step 5. Delete datastores (if user said yes)
+## Step 5. Delete datastores
 
 For each confirmed datastore, call `delete_datastore` with `project_id`, `datastore_id`.
 
-Run sequentially. Surface errors and stop on the first non-"not found" failure.
+Run sequentially. Surface errors and stop on the first non-404 failure.
 
 ---
 
-## Step 6. Clean up env groups (optional, ask)
+## Step 6. Orphaned env groups (only if scope includes them)
 
-Call `list_environment_groups` (with `project_id`, `cluster_id`). Filter to env groups whose name starts with `<project>-` AND has empty `linked_applications` after Step 3.
+If scope is `a` (apps only), skip to Step 7.
 
-Present:
+Call `list_environment_groups` (with `project_id`, `cluster_id`). Filter to env groups whose name starts with `<project_slug>-` OR equals `<project_slug>-env` / `<project_slug>` AND has empty `linked_applications` after Step 3.
+
+Present, naming each env group explicitly:
 
 ```
 Orphaned env groups (no linked apps remaining):
-  - <project>-env
-  - <project>-<service>-env
+  - <name_1>
+  - <name_2>
+  - <name_3>
 
-Delete these too? [yes / no]
+Confirm deletion of the named env groups above?
 ```
 
-If yes, call `delete_environment_group` for each.
+If yes, call `delete_environment_group` for each (parallel is fine).
 
 ---
 
@@ -119,6 +139,8 @@ If yes, call `delete_environment_group` for each.
 - `list_datastores` -> deleted ones should be gone (or `status: "deleting"`).
 - `list_environment_groups` -> deleted ones should be gone.
 
+Report a single summary to the user listing everything that was actually deleted.
+
 ---
 
 ## Edge cases
@@ -127,6 +149,7 @@ If yes, call `delete_environment_group` for each.
 |---|---|---|
 | `user does not have a role in project` | Wrong `project_id` or expired auth | `porter_authenticate`, retry |
 | `delete_application` returns 404 | App already removed | Treat as success, continue |
+| Confirmation rejected as too vague | Prompt didn't name the specific resource | Re-prompt with the exact resource name ("Delete datastore stocks-db?"), wait for explicit confirmation, retry |
 | `delete_datastore` returns "datastore has connected applications" | An app is still attached | Re-run Step 3 to ensure all apps deleted, then retry |
 | `delete_environment_group` returns "env group has linked applications" | An app still references it | Re-run Step 3, or skip this env group |
 | Datastore stuck in `deleting` for >5 min | Underlying cloud resource teardown | Inform user; do not retry-loop |
@@ -137,7 +160,7 @@ If yes, call `delete_environment_group` for each.
 ## Done state
 
 - Every app named in a local `porter.yaml` is absent from `list_apps`.
-- Datastores: deleted iff user said yes, otherwise untouched.
-- Orphaned env groups: deleted iff user said yes, otherwise untouched.
+- Datastores: deleted iff scope included them AND user named-confirmed, otherwise untouched.
+- Orphaned env groups: deleted iff scope included them AND user named-confirmed, otherwise untouched.
 - Local `porter.yaml` files: untouched (this skill does not modify the repo).
 - User informed of anything that failed to delete and why.

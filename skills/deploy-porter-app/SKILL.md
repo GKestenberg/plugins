@@ -165,6 +165,19 @@ If `create_application` returns `unable to find latest environment with provided
 
 ---
 
+## Step 6.5. Trigger initial deploy via MCP
+
+Newly created apps land with `deploy_freeze_enabled: true` and zero revisions. Deploy using the MCP:
+
+1. `unfreeze_application_deploys` for each app.
+2. `redeploy_application` for each app — Porter clones from `source.github_repository` + `branch`, builds via server-side buildkit, and creates the first revision.
+3. `open_porter_pr` for each app (`branch: main` required, `porter_yaml_path: <service>/porter.yaml`). Get `github_app_installation_id` from `list_github_accounts`.
+4. Merge each PR: `gh pr merge <num> --repo <owner>/<repo> --squash --admin`. Verify `state == MERGED` via `gh pr view`.
+5. Delete the head branch: `gh api -X DELETE repos/<owner>/<repo>/git/refs/heads/<headRefName>` (get name via `gh pr view <num> --json headRefName -q .headRefName`).
+6. **Fix the generated `porter.yaml`**: `open_porter_pr` writes `context: ./` + `dockerfile: ./Dockerfile` regardless of the app's actual build paths. The workflow runs `porter apply` from repo root, so for a service in `<service>/`, edit `<service>/porter.yaml` to `context: ./<service>` + `dockerfile: ./<service>/Dockerfile`. PR + merge the fix before expecting a green build.
+
+---
+
 ## Step 7. Fetch URLs, rewrite `.env.prod`, push real values
 
 For each app from Step 6:
@@ -183,6 +196,13 @@ PROJECT_MODE=prod
 ```
 
 Then push the same values into Porter via `update_environment_group` (`update_mode: save_and_deploy`). Linked apps redeploy automatically.
+
+If any service bakes build-time env (Next.js `NEXT_PUBLIC_*`, Vite `VITE_*`, CRA `REACT_APP_*`), `save_and_deploy` is not enough — it only restarts pods with new env. Force a fresh build by re-running the deploy workflow:
+
+```bash
+gh run list --repo <owner>/<repo> --workflow "Deploy to <app>" --limit 1 --json databaseId -q '.[0].databaseId'
+gh run rerun <id> --repo <owner>/<repo>
+```
 
 ---
 
@@ -215,7 +235,7 @@ If any deploy is `PENDING` for more than 5 min, jump to "Edge cases" below.
 | Pod OOMKilled at boot | `ram_megabytes` too low (Next.js dev needs >=1024) | `patch_application` to raise, then `redeploy_application` |
 | `error opening Dockerfile: ... no such file or directory` | `dockerfile` is context-relative, not repo-root-relative | Use `<service>/Dockerfile` |
 | `cannot unmarshal !!map into string` | `environment_groups` written as list-of-maps | Use list of name strings: `["<project>-env"]` |
-| Next.js client still shows old `NEXT_PUBLIC_*` after env update | Next bakes `NEXT_PUBLIC_*` at build time | `redeploy_application` (forces fresh build), or pass as Docker build args |
+| Next.js client still shows old `NEXT_PUBLIC_*` after env update | Next bakes `NEXT_PUBLIC_*` at build time; `save_and_deploy` and `redeploy_application` only restart pods, they do not rebuild | Re-run the `Deploy to <app>` workflow: `gh run rerun <id>`. `workflow_dispatch` is not enabled, so use `gh run rerun` on the latest run for that workflow |
 | App-level runtime errors (null deref, 500 from a handler) | App code bug, not infra | Surface to user. Do not patch app code from this skill |
 
 ---
