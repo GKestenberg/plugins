@@ -110,6 +110,8 @@ When `status == "available"`:
 - `get_datastore_credentials` with `reveal: true`
 - Stash `endpoints[0].url` as `DATABASE_URL`. Stash `password` as `POSTGRES_PASSWORD`.
 
+**If `reveal: true` is auto-mode-blocked:** Porter auto-creates a `datastore`-type env group named `<datastore-name>` whose secrets include `DB_URL` / `DB_PASS` (and variables `DB_HOST` / `DB_PORT` / `DB_USER` / `DB_NAME`). Skip the reveal call and instead attach this env group to each app alongside `<project>-env` in Step 6. If you need a single `DATABASE_URL` value to write into `.env.prod`, ask the user to paste it rather than working around the block.
+
 ---
 
 ## Step 5. Create the project-wide env group
@@ -130,7 +132,7 @@ project_id, requestBody:
     secrets:   [ {key, value}, ... ]
 ```
 
-If present, call `update_environment_group` with `update_mode: save_and_deploy`.
+If present, call `update_environment_group`. It requires `environment_group_name` as a TOP-LEVEL arg (not just `name` inside `requestBody`). Use `update_mode: save_and_deploy` in the body to trigger redeploy of linked apps.
 
 Inject the datastore `DATABASE_URL` from Step 4. Leave any `*_URL` / `*_REDIRECT_URI` values as their current `.env.prod` value for now — Step 7 rewrites them with real Porter URLs.
 
@@ -138,12 +140,18 @@ Inject the datastore `DATABASE_URL` from Step 4. Leave any `*_URL` / `*_REDIRECT
 
 ## Step 6. Create each app
 
+Determine the GitHub repo from `git remote get-url origin` (e.g. `git@github.com:<owner>/<repo>.git` → `<owner>/<repo>`). The `source` block is REQUIRED — without it, the app defaults to a local/buildkit source and `redeploy_application` rebuilds the last uploaded context instead of cloning from GitHub.
+
 For each service from Step 1, if `<project>-<service>` is absent, call `create_application`:
 
 ```
-project_id, cluster_id, deployment_target_id
+project_id, cluster_id, deployment_target_id (top-level args)
 requestBody:
   name: <project>-<service>
+  deployment_target_id: <deployment_target_id>   # ALSO required inside requestBody
+  source:
+    github_repository: <owner>/<repo>
+    branch: main
   build:
     context: ./<service>
     method: docker
@@ -156,7 +164,7 @@ requestBody:
       ram_megabytes: 1024
       instances: 1
   environment_groups:
-    - <project>-env
+    - { name: <project>-env }                # list of {name} objects, NOT bare strings
 ```
 
 If present, call `update_application` with the same shape. If you only need to change resource limits, use `patch_application`.
@@ -165,23 +173,41 @@ If `create_application` returns `unable to find latest environment with provided
 
 ---
 
+## Step 6.25. Domain assignment — IMPORTANT ordering note
+
+**Domains do NOT appear until after the first workflow-driven deploy completes.** Despite what the older version of this skill claimed, `get_application` right after `create_application` returns `services[]` with no `domains[]`. Domains are minted only once the GitHub Actions workflow opened in Step 6.5 runs and Porter reconciles the service.
+
+This means:
+- You CANNOT fetch real URLs before Step 6.5.
+- Any service that bakes env at build time (Next.js `NEXT_PUBLIC_*`, Vite `VITE_*`, CRA `REACT_APP_*`) **will** get its first build with stale/placeholder URLs from `.env.prod`. A second build pass is unavoidable.
+- Treat any `*_URL` / `*_REDIRECT_URI` value in `.env.prod` read in Step 2 as stale until Step 7 overwrites it.
+
+Plan accordingly: budget for one wasted FE build and one mandatory `gh run rerun` after Step 7 updates the env group.
+
+---
+
 ## Step 6.5. Trigger initial deploy via MCP
 
-Newly created apps land with `deploy_freeze_enabled: true` and zero revisions. Deploy using the MCP:
+Newly created apps land with `deploy_freeze_enabled: true` and zero revisions. Deploy using the MCP. All these calls take `application_id` (UUID), NOT `application_name`:
 
-1. `unfreeze_application_deploys` for each app.
-2. `redeploy_application` for each app — Porter clones from `source.github_repository` + `branch`, builds via server-side buildkit, and creates the first revision.
-3. `open_porter_pr` for each app (`branch: main` required, `porter_yaml_path: <service>/porter.yaml`). Get `github_app_installation_id` from `list_github_accounts`.
-4. Merge each PR: `gh pr merge <num> --repo <owner>/<repo> --squash --admin`. Verify `state == MERGED` via `gh pr view`.
-5. Delete the head branch: `gh api -X DELETE repos/<owner>/<repo>/git/refs/heads/<headRefName>` (get name via `gh pr view <num> --json headRefName -q .headRefName`).
-6. **Fix the generated `porter.yaml`**: `open_porter_pr` writes `context: ./` + `dockerfile: ./Dockerfile` regardless of the app's actual build paths. The workflow runs `porter apply` from repo root, so for a service in `<service>/`, edit `<service>/porter.yaml` to `context: ./<service>` + `dockerfile: ./<service>/Dockerfile`. PR + merge the fix before expecting a green build.
+1. `unfreeze_application_deploys` for each app (`application_id` required).
+2. `redeploy_application` for each app (`application_id` required) — Porter clones from `source.github_repository` + `branch`, builds via server-side buildkit, and creates the first revision.
+3. `open_porter_pr` for each app. **All params are flat top-level args, NOT wrapped in `requestBody`**:
+   - `app_name`, `github_app_installation_id`, `github_repo_owner`, `github_repo_name` (all required)
+   - `branch: "main"`, `porter_yaml_path: "<service>/porter.yaml"`, `open_pr: true`
+   - Get `github_app_installation_id` from `list_github_accounts` (use the `installation_id` field, not `id`).
+4. Merge each PR: `gh pr merge <num> --repo <owner>/<repo> --squash`. The `--admin` flag bypasses branch protections and requires separate user approval — try without it first. Verify `state == MERGED` via `gh pr view`.
+5. Delete the head branch: `gh api -X DELETE repos/<owner>/<repo>/git/refs/heads/<headRefName>` (get name via `gh pr view <num> --json headRefName -q .headRefName`). Auto-mode may block this — skip if blocked; merged branches aren't harmful.
+6. **Verify the generated `porter.yaml`**: When `<service>/porter.yaml` already exists in the repo with correct `context: ./<service>` + `dockerfile: ./<service>/Dockerfile`, `open_porter_pr` preserves it. If it doesn't exist, Porter writes one with `context: ./` + `dockerfile: ./Dockerfile` — fix and PR if so.
 
 ---
 
 ## Step 7. Fetch URLs, rewrite `.env.prod`, push real values
 
-For each app from Step 6:
+Run this AFTER the workflow deploys in Step 6.5 finish (`gh run watch` returns success). For each app from Step 6:
 - `get_application` -> read `services[].domains[].name` -> `<app-public-url>`.
+
+If `services[].domains` is still empty, the workflow hasn't reconciled yet — wait and retry. Do not proceed until every app has a domain.
 
 You now have real values for everything. Native Edit `.env.prod` to replace placeholders / localhost:
 
@@ -234,7 +260,16 @@ If any deploy is `PENDING` for more than 5 min, jump to "Edge cases" below.
 | Deploy stuck `PENDING` then `DEPLOYMENT_TIMEOUT` | Cluster out of pod slots | `list_cluster_pods` + `list_node_groups`. Look for `Too many pods` / `max node group size reached`. Bump node group max in Porter dashboard, OR `delete_application` for unused apps |
 | Pod OOMKilled at boot | `ram_megabytes` too low (Next.js dev needs >=1024) | `patch_application` to raise, then `redeploy_application` |
 | `error opening Dockerfile: ... no such file or directory` | `dockerfile` is context-relative, not repo-root-relative | Use `<service>/Dockerfile` |
-| `cannot unmarshal !!map into string` | `environment_groups` written as list-of-maps | Use list of name strings: `["<project>-env"]` |
+| `cannot unmarshal string into Go struct field ... environment_groups` | `environment_groups` written as bare strings | Use list of `{name}` objects: `[{"name": "<project>-env"}]` |
+| `deployment target id is required` | `deployment_target_id` only set at top-level args, not in `requestBody` | Also include `deployment_target_id` inside `requestBody` |
+| `redeploy_application` rebuilds stale image instead of cloning from GitHub | App was created without `source` block; defaulted to local/buildkit source | Recreate (or `update_application`) with `source: {github_repository: <owner>/<repo>, branch: main}` |
+| `open_porter_pr` 400 `validation failed on field 'GithubAppInstallationID'` | Params wrapped in `requestBody` | Pass `app_name`, `github_app_installation_id`, `github_repo_owner`, `github_repo_name`, `branch`, `porter_yaml_path`, `open_pr` as FLAT top-level args |
+| `unfreeze_application_deploys` / `redeploy_application` / `get_application` / `get_application_status` invalid args error | Passed `application_name`; tool requires UUID | Use `application_id` (UUID returned from `create_application`) |
+| `update_environment_group` invalid args `environment_group_name (invalid_type): Required` | Only set `name` inside `requestBody` | Also pass `environment_group_name` as top-level arg |
+| FE shows wrong API URL after env update | Domains don't exist at `create_application` time — first FE build always bakes stale URLs from `.env.prod` | Expect one wasted FE build. After Step 7 updates the env group with real domains, `gh run rerun <fe-workflow-id>` to rebuild with correct `NEXT_PUBLIC_*` |
+| `get_datastore_credentials reveal:true` blocked by auto-mode | Classifier treats plaintext DB password reveal as sensitive | Attach the Porter-managed `<datastore-name>` env group (datastore type) to each app — it exposes `DB_URL`/`DB_PASS`/`DB_HOST`/etc. without revealing in transcript. If a single `DATABASE_URL` value is needed in `.env.prod`, ask the user to paste it |
+| Auto-mode blocks `gh api -X DELETE .../git/refs/heads/...` | Classifier treats remote branch delete as destructive | Skip — merged head branches are harmless. Ask user only if cleanup matters |
+| Auto-mode blocks `gh pr merge --admin` | Bypasses branch protection | Retry without `--admin`; ask user if checks block the merge |
 | Next.js client still shows old `NEXT_PUBLIC_*` after env update | Next bakes `NEXT_PUBLIC_*` at build time; `save_and_deploy` and `redeploy_application` only restart pods, they do not rebuild | Re-run the `Deploy to <app>` workflow: `gh run rerun <id>`. `workflow_dispatch` is not enabled, so use `gh run rerun` on the latest run for that workflow |
 | App-level runtime errors (null deref, 500 from a handler) | App code bug, not infra | Surface to user. Do not patch app code from this skill |
 
